@@ -1,79 +1,295 @@
-# Arabic–English code-switching analyzer
+# Arabic–English Code-Switching Analyzer 
 
-This project implements Option 1 of the NLP final project: word-level language identification (LID) for Arabic–English mixed text, Arabic sentiment classification, and a shared-encoder multitask experiment. Core training notebooks and trained checkpoints remain in the three Google Drive folders listed below. This repository includes the interactive Colab app/RAG notebook, a reproducible robustness-study notebook, and application documentation.
 
-## Project scope and task mapping
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-The system addresses two related but distinct evaluation tasks. LID predicts a label for each token. Sentiment predicts one label for a whole tweet. These tasks use different datasets, label inventories, splits, and metrics, so their scores are not directly comparable. The multitask experiment jointly predicts both outputs on a third team sample.
 
-| Approach | Task and data | Held-out test result |
-| --- | --- | --- |
-| Model 1: PyTorch Transformer implemented from scratch | Token-level LID on a public manually word-annotated Arabizi corpus. The selected character-feature variant maps Arabizi and Arabic script to `Arabic`, English to `English`, and French/shared/other to `other`. | Token macro-F1 **0.8385**; token accuracy 0.8781. |
-| Model 2: fine-tuned MARBERTv2 | Tweet-level three-class sentiment on ArSAS; the notebook creates fixed-seed, stratified 70/15/15 train/validation/test partitions from its single labeled split. | Sentiment macro-F1 **0.8381**; accuracy 0.8473. |
-| Model 3: shared-encoder multitask MARBERTv2 | Token LID (`ARABIC`, `ENGLISH`, `ARABIZI`) and tweet sentiment (`negative`, `neutral`, `positive`) on the team sample. It has two task heads and three controlled variants. | The selected normalization-only variant reports test macro-F1 1.000 for LID and 1.000 for sentiment. These scores are from generated sample data and are not estimates of performance on human-collected social media. |
+A multitask NLP project for analyzing Arabic–English code-switched text. The project explores **word-level Language Identification (LID)**, **tweet-level Arabic Sentiment Classification**, and a **shared-encoder Multitask Learning model**. It also includes an interactive Colab application with documentation-based Retrieval-Augmented Generation (RAG), alongside an implemented robustness-study experiment.
 
-Model 1 is a scratch-built Transformer sequence tagger for LID only. Its implementation includes attention, multi-head attention, encoder components, and masking in PyTorch rather than `nn.Transformer` components. It does not predict sentiment. Model 2 is MARBERTv2 with a sentiment classification head only; it does not perform token-level LID. Model 3 fine-tunes a pretrained MARBERTv2 encoder with separate token-labeling and sentence-classification heads; it is not trained from random initialization. Therefore the comparison is task-specific: compare Models 1 and 3 only on LID with the caveat that their datasets and tag inventories differ; compare Models 2 and 3 only on sentiment with the caveat that their datasets differ. Do not rank the three by one shared score.
+> **Project Note:** The three models solve different tasks and use different datasets. Their evaluation scores should be interpreted within each task, not as a direct leaderboard.
 
-The team sample was generated, not human-collected. Its use was accepted by the instructor. That approval does not establish independent annotator agreement; no inter-annotator agreement is claimed. The near-perfect Model 3 results likely reflect the constructed sample and should not be presented as evidence of generalization to naturally occurring mixed-language posts.
+---
 
-## Data, preprocessing, and evaluation
+## Table of Contents
 
-Model 1 loads the public Arabizi word-annotated corpus and groups tokens by utterance. It uses an 80/10/10 train/validation/test split with seed 42. The selected architecture uses a 96-dimensional word embedding, 24-dimensional character embeddings, a 128-dimensional Transformer representation, four attention heads, two layers, a 256-dimensional feed-forward layer, and dropout 0.15. AdamW uses a learning rate of 3e-4; training runs for up to eight epochs with early stopping. The notebook compares a baseline to character-feature and normalization variants, selects by validation macro-F1, and reports the test set only after selection. Its test report includes per-class scores and analysis by script and proximity to language switches.
+- [Project Overview](#project-overview)
+- [Models and Results](#models-and-results)
+- [Methodology](#methodology)
+- [Datasets](#datasets)
+- [Repository Contents](#repository-contents)
+- [Checkpoints](#checkpoints)
+- [Getting Started](#getting-started)
+- [Bonus Components](#bonus-components)
+- [Limitations and Responsible Use](#limitations-and-responsible-use)
+- [Reproducibility Notes](#reproducibility-notes)
+- [References](#references)
 
-Model 2 uses the Hugging Face tokenizer paired with `UBC-NLP/MARBERTv2`, with a maximum length of 128 subwords. It trains for up to four epochs using AdamW at 2e-5 and validation macro-F1-based early stopping. Labels are negative, neutral, and positive. MARBERTv2 uses subword tokenization, so a written word can map to multiple model pieces; this classifier pools the sequence into one tweet-level prediction. The dataset's published Hugging Face version contains one labeled split, so its held-out partitions are reproducible notebook-created splits rather than official dataset test partitions.
+## Project Overview
 
-Model 3 validates token/tag alignment and supported labels, groups identical normalized texts so duplicates do not cross data partitions, and splits into train/validation/test sets. Its fast experiment compares three variants: baseline (no normalization, no character features), normalization only, and character features only. The fourth factorial combination (both normalization and character features) is not run. LID stays aligned with the original tokens; normalization changes the sentiment input. The tokenizer's `word_ids` mapping aligns subwords to word-level labels. The run is capped at two epochs per variant. On this constructed sample, normalization-only yielded LID macro-F1 1.000 and sentiment macro-F1 1.000; character-features-only yielded 0.2766 and 0.1756 respectively on test. Treat these as sample-specific measurements, not deployment performance.
+The project addresses two complementary NLP tasks:
 
-The notebooks explore data distributions, inspect duplicates and label alignment where relevant, record loss histories, and produce test metrics, confusion matrices or error examples. Results depend on external model and dataset availability, library versions, and runtime hardware.
+1. **Language Identification (LID):** Predicts a language label for every token in mixed Arabic–English text.
+2. **Sentiment Classification:** Predicts one sentiment label for an entire tweet.
+
+A third experiment combines both tasks using a shared MARBERTv2 encoder with separate task-specific output heads.
+
+## Models and Results
+
+| Model | Task | Dataset | Held-out Test Results |
+|---|---|---|---|
+| **Model 1 — Scratch Transformer** | Token-level LID | Arabizi Corpus | **Macro-F1: 0.8385** · Accuracy: 0.8781 |
+| **Model 2 — Fine-tuned MARBERTv2** | Tweet-level Sentiment | ArSAS | **Macro-F1: 0.8381** · Accuracy: 0.8473 |
+| **Model 3 — Multitask MARBERTv2** | LID + Sentiment | Generated Team Sample | **LID Macro-F1: 1.000** · **Sentiment Macro-F1: 1.000** |
+
+### Important Interpretation of Results
+
+- **Model 1:** Maps Arabizi and Arabic-script tokens to `Arabic`, English tokens to `English`, and French/shared/other tokens to `other`.
+- **Model 2:** Predicts `negative`, `neutral`, or `positive` for an entire tweet.
+- **Model 3:** Predicts token-level `ARABIC`, `ENGLISH`, or `ARABIZI`, alongside tweet-level sentiment.
+- Model 3's near-perfect scores were obtained on a generated team sample. They should not be interpreted as evidence of generalization to naturally occurring social-media content.
+- The datasets, label inventories, and evaluation setups differ. Comparisons should therefore remain task-specific.
+
+## Model 1 — Transformer from Scratch
+
+A PyTorch Transformer sequence tagger developed from scratch for token-level language identification.
+
+**Implementation Highlights**
+- Custom attention and multi-head attention components.
+- Transformer encoder layers and masking implemented in PyTorch.
+- Word embeddings combined with character-level features.
+- Baseline, character-feature, and normalization variants.
+- Model selection based on validation macro-F1.
+
+**Selected Configuration**
+- Word Embedding Dimension: 96
+- Character Embedding Dimension: 24
+- Transformer Dimension: 128
+- Attention Heads: 4
+- Encoder Layers: 2
+- Feed-Forward Dimension: 256
+- Dropout: 0.15
+- Optimizer: AdamW
+- Learning Rate: `3e-4`
+- Maximum Training Duration: 8 epochs with early stopping.
+
+**Test Performance**
+- Macro-F1: **0.8385**
+- Accuracy: **0.8781**
+
+The evaluation also includes per-class metrics and error analysis by script and proximity to language switches.
+
+## Model 2 — Fine-tuned MARBERTv2
+
+A three-class Arabic sentiment classifier built by fine-tuning [`UBC-NLP/MARBERTv2`](https://huggingface.co/UBC-NLP/MARBERTv2).
+
+**Implementation Highlights**
+- Hugging Face tokenizer and pretrained MARBERTv2 encoder.
+- Maximum sequence length: 128 subwords.
+- AdamW optimizer with a learning rate of `2e-5`.
+- Training for up to 4 epochs.
+- Early stopping based on validation macro-F1.
+- Sentiment labels: `negative`, `neutral`, and `positive`.
+
+**Test Performance**
+- Macro-F1: **0.8381**
+- Accuracy: **0.8473**
+
+The published Hugging Face dataset version contains one labeled split. Therefore, the notebook creates reproducible, fixed-seed, stratified 70/15/15 train/validation/test partitions rather than using an official dataset test partition.
+
+## Model 3 — Shared-Encoder Multitask MARBERTv2
+
+A multitask model that fine-tunes a pretrained MARBERTv2 encoder and attaches two task-specific heads:
+
+- A token-classification head for language identification.
+- A sequence-classification head for tweet sentiment.
+
+**Label Sets**
+- LID: `ARABIC`, `ENGLISH`, `ARABIZI`
+- Sentiment: `negative`, `neutral`, `positive`
+
+**Experiment Variants**
+
+1. **Baseline:** No normalization and no character features.
+2. **Normalization Only.**
+3. **Character Features Only.**
+
+The fourth factorial combination (normalization and character features together) was not run.
+
+The experiment validates token/tag alignment, groups identical normalized texts to prevent duplicates from crossing data partitions, and uses train/validation/test splits. The tokenizer's `word_ids` mapping aligns subword tokens with word-level labels.
+
+**Reported Results on the Generated Team Sample**
+
+| Variant | LID Test Macro-F1 | Sentiment Test Macro-F1 |
+|---|---:|---:|
+| Normalization Only | **1.0000** | **1.0000** |
+| Character Features Only | 0.2766 | 0.1756 |
+
+These results describe performance on the constructed sample only, not real-world deployment performance.
+
+## Methodology
+
+### Data Preparation and Evaluation
+
+- **Model 1:** Uses an 80/10/10 train/validation/test split with seed `42`.
+- **Model 2:** Uses stratified 70/15/15 partitions from the single labeled ArSAS split.
+- **Model 3:** Validates labels and token alignment, groups identical normalized texts before splitting, and evaluates three experiment variants.
+
+The notebooks include data inspection, distribution analysis, duplicate checks where relevant, loss-history tracking, test metrics, confusion matrices, and error examples.
+
+### Evaluation Metrics
+
+The project reports:
+- Accuracy
+- Macro-F1
+
+Macro-F1 is particularly useful when class frequencies differ because it gives each class equal weight in the final average.
+
+## Datasets
+
+| Dataset | Used For | Description |
+|---|---|---|
+| [HaifaCLG Arabizi Corpus](https://github.com/HaifaCLG/Arabizi) | Model 1 | Public manually word-annotated Arabizi corpus. |
+| [ArSAS Dataset](https://huggingface.co/datasets/Qanadil/ArSAS_An_Arabic_Speech-Act_and_Sentiment_Corpus_of_Tweets) | Model 2 | Arabic speech-act and sentiment corpus of tweets. |
+| Team Sample | Model 3 | Generated sample accepted by the instructor. |
+
+## Repository Contents
+
+```text
+.
+├── model1_scratch.ipynb
+├── model2_finetuned.ipynb
+├── model3_multitask_fast.ipynb
+├── notebooks/
+│   └── Option1_Interactive_App_RAG.ipynb
+└── research_bonus/
+    └── robustness/
+        └── robustness_study.ipynb
+```
+
+This tree highlights the main project notebooks and experiment components.
 
 ## Checkpoints
 
-The trained checkpoint folders are stored in Google Drive and require access to the corresponding account. Download or mount them before inference. These identifiers are Drive folder IDs, not public links:
+The trained checkpoints are stored in Google Drive folders and require access to the corresponding Google account.
 
-- Model 1 scratch LID: `1xdvkQJiGx3VymHEZug98h9KlBXw2iD_1`
-- Model 2 MARBERTv2 sentiment: `1HtnU8o_HCcw4RLhxzSorrUQPFHhOw4a0`
-- Model 3 multitask: `1SSBlUG5I84EW7lXSSCCkePHn7nMlIJYI`
+| Model | Google Drive Folder ID |
+|---|---|
+| Model 1 — Scratch LID | `1xdvkQJiGx3VymHEZug98h9KlBXw2iD_1` |
+| Model 2 — MARBERTv2 Sentiment | `1HtnU8o_HCcw4RLhxzSorrUQPFHhOw4a0` |
+| Model 3 — Multitask MARBERTv2 | `1SSBlUG5I84EW7lXSSCCkePHn7nMlIJYI` |
 
-Model 1 stores PyTorch state and vocabulary artifacts. Model 2 saves the Hugging Face model and tokenizer, training history, metrics, and test predictions. Model 3 saves its selected state dictionary and metadata along with ablation results and training histories. Follow each notebook's inference cells for the exact loading code and expected preprocessing.
+**Saved Artifacts**
+- Model 1: PyTorch state and vocabulary artifacts.
+- Model 2: Hugging Face model and tokenizer, training history, metrics, and test predictions.
+- Model 3: Selected state dictionary, metadata, ablation results, and training histories.
 
-## Setup and reproduction
+Mount or download the relevant folder before inference. Follow the corresponding notebook's inference cells for the exact loading procedure.
 
-The notebooks were executed in a notebook runtime and install dependencies in their own setup cells. Use Python 3.10 or later with PyTorch, Transformers, Hugging Face Hub, pandas, NumPy, scikit-learn, Matplotlib, seaborn, and the notebook-specific helpers. A CUDA GPU speeds training but is not required; CPU runs may be slow. Model downloads require network access. Model 3 also requires the team CSV upload.
+## Getting Started
 
-1. Open the notebooks in order: `model1_scratch.ipynb`, `model2_finetuned.ipynb`, and `model3_multitask_fast.ipynb`.
-2. Run each notebook from top to bottom. The notebooks set random seeds to 42. Model 2 fetches ArSAS and its pretrained checkpoint. Model 1 downloads the annotated corpus. Model 3 prompts for the team CSV.
-3. Keep train/validation/test separation intact. Do not use test results to select hyperparameters or checkpoints.
-4. To load saved checkpoints, mount or download the Drive folders above and pass their local paths to the corresponding notebook inference functions.
+### Requirements
 
-No `requirements.txt` or fully standalone local command-line entry point is included in the supplied notebook set. Re-running against newer dependency versions may change results; record exact versions and runtime details for a formal reproduction.
+The notebooks were executed in a notebook runtime and install their dependencies in their own setup cells.
 
-## Bonus components and their scope
+The project uses:
 
-### Interactive application and documentation-based RAG
+- Python 3.10 or later
+- PyTorch
+- Transformers
+- Hugging Face Hub
+- pandas and NumPy
+- scikit-learn
+- Matplotlib and seaborn
+- Notebook-specific helper libraries
 
-[`notebooks/Option1_Interactive_App_RAG.ipynb`](notebooks/Option1_Interactive_App_RAG.ipynb) provides a Colab/Gradio interface that loads the trained checkpoints from the three Drive folders. It accepts text, runs the supported model/task combination, displays outputs, and includes a documentation-grounded RAG assistant with retrieved snippets, citations, and an abstention path. The notebook uses a small local FLAN-T5 generator with an extractive fallback. Run it in Colab with Drive access and a GPU runtime; its shared Gradio URL lasts only while the Colab session is running.
+A CUDA-enabled GPU is recommended for faster training, but CPU execution is also possible. Internet access is required to download datasets and pretrained models.
 
-The models have different task capabilities. Model 1 performs token-level LID, Model 2 performs sentiment only, and Model 3 performs both. The interface prevents unsupported task/model combinations and labels their different tag inventories. It does not present fabricated predictions.
+### Running the Notebooks
 
-### Research bonus: robustness
+1. Open the notebooks in Google Colab or a compatible Jupyter environment.
+2. Run the setup cells to install dependencies.
+3. Execute the notebooks from top to bottom in this order:
+   - `model1_scratch.ipynb`
+   - `model2_finetuned.ipynb`
+   - `model3_multitask_fast.ipynb`
+4. Model 1 downloads the annotated corpus.
+5. Model 2 fetches ArSAS and the pretrained MARBERTv2 checkpoint.
+6. Model 3 prompts you to upload the team CSV file.
+7. For inference, mount or download the relevant Google Drive checkpoint folder.
 
-[`research_bonus/robustness/robustness_study.ipynb`](research_bonus/robustness/robustness_study.ipynb) defines a controlled translation-swap test on the fixed Model 1 test split. It uses the public MUSE English-Arabic bilingual lexicon, swaps eligible Arabic-labeled tokens at requested rates from 0% to 50%, updates gold labels, reports token accuracy and macro-F1, and saves a degradation plot and CSV. The notebook checks lexicon coverage and stops rather than fabricating metrics if the vocabulary match is insufficient. The experiment is implemented but has not yet been executed in Colab, so no robustness scores are claimed here.
+**Reproducibility:** The notebooks set random seeds to `42`. Keep train/validation/test separation intact, and do not use test-set results to select hyperparameters or checkpoints.
 
-### Dataset release status
+> There is currently no `requirements.txt` file or fully standalone local command-line entry point in the supplied notebook set.
 
-The instructor-approved team sample is used for Model 3. The sample was generated, and no independent annotation rounds or inter-annotator agreement score are included. The repository does not claim a human-annotated dataset release or fabricate an agreement statistic. The research bonus only requires one or more of its listed extensions; this project implements the robustness study.
+## Bonus Components
 
-## Limitations and responsible use
+### 1. Interactive Colab Application and Documentation-Based RAG
 
-The LID corpus combines several original annotation categories into three broad classes, which loses distinctions such as French and shared words. The Arabizi and dialect conventions in training may not cover other regions, spelling styles, named entities, or platforms. ArSAS is tweet data and has class imbalance; the positive class has fewer examples than negative and neutral. The Model 2 held-out split is created from one dataset partition rather than an official test set. The Model 3 sample is generated and yields near-perfect scores, so those metrics do not support claims about human annotation quality or real-world performance. None of these models should be used for consequential decisions without validation on representative, independently labeled data.
+Notebook: [`notebooks/Option1_Interactive_App_RAG.ipynb`](notebooks/Option1_Interactive_App_RAG.ipynb)
 
-AI assistance used during development or writing must be disclosed in the submitted report and repository in accordance with the course integrity rules. The team is responsible for reviewing the code, results, sources, and any AI-assisted output and for being able to explain the work.
+This notebook provides a Colab/Gradio interface that loads the three trained checkpoints from Google Drive.
 
-## Sources
+**Features**
+- Accepts user-provided text.
+- Runs supported model/task combinations.
+- Displays model outputs.
+- Includes a documentation-grounded RAG assistant.
+- Provides retrieved snippets and citations.
+- Includes an abstention path when documentation does not support an answer.
 
-- Assignment brief: `/home/ubuntu/upload/pasted_file_WDGWoz_NLP_Final_Project.pdf` (local course file).
-- Arabizi word annotations: [HaifaCLG Arabizi corpus](https://github.com/HaifaCLG/Arabizi).
-- ArSAS dataset: [Qanadil/ArSAS on Hugging Face](https://huggingface.co/datasets/Qanadil/ArSAS_An_Arabic_Speech-Act_and_Sentiment_Corpus_of_Tweets).
-- ArSAS paper: [Arabic Speech-Act and Sentiment Corpus of Tweets](http://lrec-conf.org/workshops/lrec2018/W30/pdf/22_W30.pdf).
-- MARBERTv2 checkpoint and model details: [UBC-NLP/MARBERTv2](https://huggingface.co/UBC-NLP/MARBERTv2).
-- Transformers documentation: [Hugging Face Transformers](https://huggingface.co/docs/transformers/index).
+The notebook uses a small local FLAN-T5 generator with an extractive fallback.
+
+Run it in Colab with Google Drive access and a GPU runtime. The generated Gradio sharing URL remains available only while the Colab session is running.
+
+The interface respects each model's capabilities: Model 1 supports LID, Model 2 supports sentiment, and Model 3 supports both.
+
+### 2. Research Bonus — Robustness Study
+
+Notebook: [`research_bonus/robustness/robustness_study.ipynb`](research_bonus/robustness/robustness_study.ipynb)
+
+The robustness experiment implements a controlled translation-swap test on the fixed Model 1 test split.
+
+**Experiment Workflow**
+- Uses the public MUSE English–Arabic bilingual lexicon.
+- Replaces eligible Arabic-labeled tokens at requested rates from 0% to 50%.
+- Updates the gold labels after each eligible replacement.
+- Reports token accuracy and macro-F1.
+- Saves a degradation plot and CSV results.
+- Checks lexicon coverage and stops if vocabulary matching is insufficient.
+
+**Execution Status:** The experiment is implemented but has not yet been executed in Colab. No robustness scores are claimed.
+
+### 3. Dataset Release Status
+
+The instructor-approved team sample used by Model 3 is generated data. The project does not claim that it is a human-annotated dataset release, and it does not report an inter-annotator agreement statistic.
+
+## Limitations and Responsible Use
+
+- The LID corpus combines several original annotation categories into three broad classes, losing distinctions such as French and shared words.
+- Training data may not cover all Arabizi conventions, Arabic dialects, regional spelling styles, named entities, or social-media platforms.
+- ArSAS contains class imbalance; the positive class has fewer examples than the negative and neutral classes.
+- Model 2's held-out evaluation uses notebook-created partitions rather than an official test partition.
+- Model 3's generated sample produces near-perfect scores, but these results do not establish performance on naturally occurring mixed-language posts.
+- The models should not be used for consequential decisions without validation on representative, independently labeled data.
+
+## Reproducibility Notes
+
+Results may vary with external dataset and model availability, library versions, and runtime hardware.
+
+For formal reproduction:
+- Record Python and package versions.
+- Record runtime and hardware details.
+- Preserve the provided data splits and random seeds.
+- Keep test data separate from model selection.
+- Follow the preprocessing and checkpoint-loading code in each notebook.
+
+AI assistance used during development or writing must be disclosed in the submitted report and repository in accordance with the course integrity rules.
+
+## References
+
+1. **Course Assignment Brief:** NLP Final Project assignment brief.
+2. **Arabizi Corpus:** [HaifaCLG/Arabizi](https://github.com/HaifaCLG/Arabizi).
+3. **ArSAS Dataset:** [Qanadil/ArSAS on Hugging Face](https://huggingface.co/datasets/Qanadil/ArSAS_An_Arabic_Speech-Act_and_Sentiment_Corpus_of_Tweets).
+4. **ArSAS Research Paper:** [Arabic Speech-Act and Sentiment Corpus of Tweets](http://lrec-conf.org/workshops/lrec2018/W30/pdf/22_W30.pdf).
+5. **MARBERTv2:** [UBC-NLP/MARBERTv2](https://huggingface.co/UBC-NLP/MARBERTv2).
+6. **Transformers Documentation:** [Hugging Face Transformers](https://huggingface.co/docs/transformers/index).
