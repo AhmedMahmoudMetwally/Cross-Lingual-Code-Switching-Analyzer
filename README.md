@@ -3,7 +3,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Python Version](https://img.shields.io/badge/Python-3.15-blue.svg)](https://www.python.org/)
-[![Streamlit](https://img.shields.io/badge/Streamlit-App-red.svg)](https://gradio.io/)
+[![Streamlit](https://img.shields.io/badge/gradio-App-red.svg)](https://gradio.io/)
 
 
 A multitask NLP project for analyzing Arabic–English code-switched text. The project explores **word-level Language Identification (LID)**, **tweet-level Arabic Sentiment Classification**, and a **shared-encoder Multitask Learning model**. It also includes an interactive Colab application with documentation-based Retrieval-Augmented Generation (RAG), alongside an implemented robustness-study experiment.
