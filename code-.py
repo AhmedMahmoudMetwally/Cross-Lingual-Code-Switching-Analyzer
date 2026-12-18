@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import re
@@ -6,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 import torch
 import torch.nn as nn
@@ -14,22 +16,36 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 # =============================================================================
-# CONFIG: عدّل اسم الـ Hugging Face Repo بتاعك لو رفعت الـ checkpoints عليه
+# CONFIG
 # =============================================================================
-HF_REPO_ID = os.getenv("HF_REPO_ID", "")  # مثال: "AhmedMahmoudMetwally/cs-checkpoints"
+HF_REPO_ID = os.getenv("HF_REPO_ID", "")
 CHECKPOINT_FILES = {
-    "Model 1 (Scratch Transformer)": (
+    "Model 1 · Scratch Transformer": (
         "checkpoints/scratch_lid_norm-full_char1_seed42.pt",
         "checkpoints/scratch_sent_norm-full_char1_seed42.pt",
     ),
-    "Model 2 (XLM-R Separate)": (
+    "Model 2 · XLM-R Separate": (
         "checkpoints/xlmr_lid_norm-full_seed42.pt",
         "checkpoints/xlmr_sent_norm-full_seed42.pt",
     ),
-    "Model 3 (XLM-R Multitask)": (
+    "Model 3 · XLM-R Multitask": (
         "checkpoints/xlmr_lid+sent_norm-full_lam1.0_seed42.pt",
         None,
     ),
+}
+
+SAMPLES = {
+    "Franco + Arabic": "el movie كانت gamda gedan بس النهاية شوية slow",
+    "Egyptian + Arabizi": "انا 3ayez اروح السينما بكرة مع صحابي",
+    "Mixed Social": "@ahmed shoft el video https://t.co/demo دا تحفة بجد 🔥",
+    "MSA / Formal": "تقدم هذه الدراسة تحليلا شاملا لظاهرة التبديل اللغوي",
+}
+
+TAG_COLORS = {
+    "lang1": ("#0284C7", "#E0F2FE"),   # Arabic / Primary
+    "lang2": ("#7C3AED", "#EDE9FE"),   # Dialect / Secondary
+    "ne":    ("#D97706", "#FEF3C7"),   # Named Entity
+    "other": ("#475569", "#E2E8F0"),   # Punctuation / Other
 }
 
 # =============================================================================
@@ -399,72 +415,152 @@ class CodeSwitchAnalyzer:
         }
 
 
+class DemoAnalyzer:
+    """Preview analyzer used only when .pt checkpoints are not present."""
+    def __init__(self, bias: float = 0.0):
+        self.bias = bias
+
+    def analyze(self, text: str) -> dict:
+        tokens = simple_tokenize(text)
+        normed = [normalize_word(t, "full") for t in tokens]
+        tags = []
+        for t, n in zip(tokens, normed):
+            if t in ("<URL>", "<USER>") or re.fullmatch(r"[^\w\s]+", t):
+                tags.append("other")
+            elif t.istitle() and ARABIC_RE.search(t) is None:
+                tags.append("ne")
+            elif looks_franco(t) or (ARABIC_RE.search(n) and not ARABIC_RE.search(t)):
+                tags.append("lang2")
+            else:
+                tags.append("lang1")
+
+        low = text.lower()
+        pos_hits = sum(k in low for k in ("gamda", "gamed", "حلو", "تحفة", "جميل", "مبسوط", "7elw"))
+        neg_hits = sum(k in low for k in ("وحش", "سيء", "بطيء", "sad", "bad", "we7esh"))
+        raw = np.array([
+            0.45 + 0.25 * pos_hits + self.bias,
+            0.35 + 0.10 * (len(set(tags)) > 1),
+            0.20 + 0.25 * neg_hits - self.bias * 0.5,
+        ], dtype=float)
+        probs = np.exp(raw) / np.exp(raw).sum()
+        labels = ["Positive", "Neutral", "Negative"]
+        idx = int(np.argmax(probs))
+        return {
+            "tokens": tokens,
+            "language_tags": tags,
+            "normalized": normed,
+            "sentiment": labels[idx],
+            "sentiment_probs": {lbl: float(p) for lbl, p in zip(labels, probs)},
+        }
+
+
 # =============================================================================
 # 3. DOCUMENTATION RAG CHATBOT
 # =============================================================================
-DOC_TEXT = """# Cross-Lingual Code-Switching Analyzer — Documentation
-
+DOC_TEXT = """
 ## Overview
-The Cross-Lingual Code-Switching Analyzer processes social media text mixing Arabic, Egyptian dialect, Arabizi (Franco), and English. It performs three tasks:
-1. Word-level Language Identification (LID): tags each token with its language label.
-2. Script and Variant Normalization: converts Franco/Arabizi (e.g., 3ayez -> عايز, 7aga -> حاجة, gamda -> جامدة), normalizes Arabic orthographic variants (أ/إ/آ -> ا, ى -> ي), removes diacritics and tatweel, collapses elongation, and protects URLs (<URL>) and mentions (<USER>).
-3. Downstream Sentiment Analysis: predicts the overall sentiment of the mixed-language text.
+Cross-Lingual Code-Switching Analyzer handles social media text mixing Arabic, Egyptian dialect, Arabizi (Franco), and English. It performs token-level Language Identification (LID), normalization, and sentiment analysis.
 
 ## Datasets
-- Language Identification: LinCE benchmark (lid_msaea), which covers MSA vs. Egyptian Arabic token-level tags (lang1, lang2, NE, other, etc.).
-- Sentiment Analysis: ArSAS (Arabic Speech-Act and Sentiment Corpus of Tweets), deduplicated before stratified 80/10/10 splitting.
+- LID: LinCE benchmark (lid_msaea) covering MSA vs. Egyptian Arabic token tags.
+- Sentiment: ArSAS (Arabic Speech-Act and Sentiment Corpus of Tweets) with deduplicated stratified splits.
 
 ## Model 1: Scratch Transformer Encoder
-Built from scratch in PyTorch without using nn.Transformer, nn.TransformerEncoder, nn.TransformerDecoder, or nn.MultiheadAttention. Implements ScaledDotProductAttention, MultiHeadAttention, PositionwiseFeedForward, EncoderLayer, PositionalEncoding, and an optional CharCNNEncoder.
+Built in PyTorch using custom MultiHeadAttention, EncoderLayer, PositionalEncoding, and optional CharCNNEncoder without nn.Transformer.
 
 ## Model 2: Fine-tuned XLM-R (Separate Models)
-Uses FacebookAI/xlm-roberta-base with separate fine-tuned models for LID (token-level classification, label placed on first sub-word only, rest masked with -100) and Sentiment (CLS head).
+Separate XLM-R models for LID (first sub-word tagging) and Sentiment (CLS classification).
 
 ## Model 3: Multitask XLM-R (Shared Encoder)
-Uses one shared XLM-R encoder with two heads (LID and Sentiment) trained jointly using combined loss: L_total = L_LID + lambda * L_sent, with lambda swept across {0.5, 1.0, 2.0}.
+Single shared XLM-R encoder with dual heads trained jointly via L_total = L_LID + lambda * L_sent.
 """
 
 
 def chunk_markdown(text):
-    chunks, current_title, current_lines = [], "General", []
+    chunks, title, lines = [], "General", []
     for line in text.splitlines():
         if line.startswith("## "):
-            if current_lines:
-                chunks.append({"title": current_title, "content": "\n".join(current_lines).strip()})
-            current_title, current_lines = line.replace("## ", "").strip(), []
+            if lines:
+                chunks.append({"title": title, "content": "\n".join(lines).strip()})
+            title, lines = line.replace("## ", "").strip(), []
         elif line.strip():
-            current_lines.append(line)
-    if current_lines:
-        chunks.append({"title": current_title, "content": "\n".join(current_lines).strip()})
+            lines.append(line)
+    if lines:
+        chunks.append({"title": title, "content": "\n".join(lines).strip()})
     return chunks
 
 
 class DocumentationRAG:
     def __init__(self, doc_text, top_k=2):
         self.chunks = chunk_markdown(doc_text)
-        self.corpus = [f"{c['title']}: {c['content']}" for c in self.chunks]
-        self.vectorizer = TfidfVectorizer(ngram_range=(1, 2))
-        self.matrix = self.vectorizer.fit_transform(self.corpus)
+        self.vec = TfidfVectorizer(ngram_range=(1, 2))
+        self.mat = self.vec.fit_transform([f"{c['title']}: {c['content']}" for c in self.chunks])
         self.top_k = top_k
 
     def answer(self, query):
-        q_vec = self.vectorizer.transform([query])
-        sims = cosine_similarity(q_vec, self.matrix).flatten()
-        top_idx = sims.argsort()[::-1][: self.top_k]
-        results = [
+        sims = cosine_similarity(self.vec.transform([query]), self.mat).flatten()
+        idx = sims.argsort()[::-1][: self.top_k]
+        hits = [
             {"title": self.chunks[i]["title"], "score": float(sims[i]), "content": self.chunks[i]["content"]}
-            for i in top_idx if sims[i] > 0
+            for i in idx if sims[i] > 0
         ]
-        if not results:
-            return "No relevant information was found in the documentation.", []
-        answer_md = "\n\n".join(f"**[{r['title']}]**\n{r['content']}" for r in results)
-        sources = [f"- {r['title']} (similarity={r['score']:.3f})" for r in results]
-        return answer_md, sources
+        if not hits:
+            return "لم أجد مقطعًا مطابقًا في التوثيق الحالي.", []
+        body = "\n\n".join(f"**{h['title']}**\n{h['content']}" for h in hits)
+        return body, hits
 
 
 # =============================================================================
-# 4. STREAMLIT UI & MODEL LOADING
+# 4. UI HELPERS & STYLES
 # =============================================================================
+st.set_page_config(
+    page_title="Code-Switching Analyzer Studio",
+    page_icon="🌐",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown("""
+<style>
+.hero-box {
+    background: linear-gradient(135deg, rgba(14,165,233,0.16), rgba(124,58,237,0.16));
+    border: 1px solid rgba(148,163,184,0.22);
+    border-radius: 16px;
+    padding: 20px 24px;
+    margin-bottom: 16px;
+}
+.token-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 14px;
+    border-radius: 14px;
+    background: rgba(15,23,42,0.55);
+    border: 1px solid rgba(148,163,184,0.18);
+}
+.token-pill {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 7px 11px;
+    border-radius: 10px;
+    border: 1px solid rgba(255,255,255,0.14);
+    min-width: 68px;
+}
+.token-word { font-weight: 700; font-size: 0.96rem; }
+.token-tag  { font-size: 0.72rem; opacity: 0.92; margin-top: 2px; }
+.token-norm { font-size: 0.72rem; opacity: 0.75; }
+.source-card {
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: rgba(30,41,59,0.65);
+    border-left: 3px solid #0EA5E9;
+    margin-bottom: 8px;
+}
+</style>
+""", unsafe_allow_html=True)
+
+
 def resolve_ckpt(local_path: str | None) -> str | None:
     if not local_path:
         return None
@@ -481,7 +577,7 @@ def resolve_ckpt(local_path: str | None) -> str | None:
 @st.cache_resource
 def load_analyzers():
     device = torch.device("cpu")
-    loaded = {}
+    loaded, is_demo = {}, False
     for name, (lid_p, sent_p) in CHECKPOINT_FILES.items():
         lid_path = resolve_ckpt(lid_p)
         sent_path = resolve_ckpt(sent_p) if sent_p else None
@@ -489,76 +585,220 @@ def load_analyzers():
             lid_pred = Predictor(lid_path, device)
             sent_pred = Predictor(sent_path, device) if sent_path else lid_pred
             loaded[name] = CodeSwitchAnalyzer(lid_pred, sent_pred)
-    return loaded
+    if not loaded:
+        is_demo = True
+        loaded = {
+            "Model 1 · Scratch Transformer": DemoAnalyzer(bias=-0.05),
+            "Model 2 · XLM-R Separate": DemoAnalyzer(bias=0.05),
+            "Model 3 · XLM-R Multitask": DemoAnalyzer(bias=0.10),
+        }
+    return loaded, is_demo
 
 
-st.set_page_config(page_title="Cross-Lingual Code-Switching Analyzer", layout="wide")
-st.title("Cross-Lingual Code-Switching Analyzer (Option 1)")
+def render_token_badges(tokens, tags, norms):
+    html = ['<div class="token-wrap">']
+    for tok, tag, norm in zip(tokens, tags, norms):
+        bg, fg = TAG_COLORS.get(tag.lower(), ("#334155", "#F1F5F9"))
+        html.append(
+            f'<div class="token-pill" style="background:{bg};color:{fg};">'
+            f'<span class="token-word">{tok}</span>'
+            f'<span class="token-tag">{tag}</span>'
+            f'<span class="token-norm">{norm}</span>'
+            f'</div>'
+        )
+    html.append("</div>")
+    st.markdown("".join(html), unsafe_allow_html=True)
 
-analyzers = load_analyzers()
+
+def render_probs_chart(probs: dict, title: str = "Sentiment Probabilities"):
+    labels = list(probs.keys())
+    vals = [round(float(v) * 100, 2) for v in probs.values()]
+    fig = go.Figure(
+        go.Bar(
+            x=vals,
+            y=labels,
+            orientation="h",
+            text=[f"{v:.1f}%" for v in vals],
+            textposition="outside",
+        )
+    )
+    fig.update_layout(
+        title=title,
+        xaxis=dict(range=[0, 110], title="Confidence (%)"),
+        height=240,
+        margin=dict(l=10, r=20, t=40, b=10),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
+# =============================================================================
+# SIDEBAR & HEADER
+# =============================================================================
+analyzers, is_demo = load_analyzers()
 rag = DocumentationRAG(DOC_TEXT, top_k=2)
 
-if not analyzers:
-    st.warning(
-        "لم يتم العثور على ملفات checkpoints (`.pt`). "
-        "ارفعها داخل مجلد `checkpoints/` أو عرّف متغير `HF_REPO_ID` في Secrets على Streamlit Cloud."
-    )
+with st.sidebar:
+    st.header("⚙️ Studio Controls")
+    st.caption("Runtime Status")
+    if is_demo:
+        st.info("Demo Preview Mode (no `.pt` checkpoints found)")
+    else:
+        st.success(f"Live Checkpoints Loaded ({len(analyzers)} models)")
+    st.markdown("**LID Tag Legend**")
+    st.markdown("🟦 `lang1` · 🟪 `lang2` · 🟨 `ne` · ⬜ `other`")
+    st.divider()
+    st.caption("Tip: Set `HF_REPO_ID` in Streamlit Secrets to auto-download `.pt` files.")
+
+st.markdown("""
+<div class="hero-box">
+  <h2 style="margin:0;">🌐 Cross-Lingual Code-Switching Analyzer</h2>
+  <p style="margin:6px 0 0 0;opacity:0.85;">
+    Token-level Language Identification · Franco/Arabizi Normalization · Sentiment Analysis · Documentation RAG
+  </p>
+</div>
+""", unsafe_allow_html=True)
 
 tab1, tab2, tab3 = st.tabs([
-    "1. Single Model Analysis",
-    "2. Compare All 3 Models",
-    "3. Documentation RAG Chatbot",
+    "✨ Single Model Studio",
+    "⚖️ Compare All 3 Models",
+    "💬 Documentation RAG",
 ])
 
+# =============================================================================
+# TAB 1: SINGLE MODEL
+# =============================================================================
 with tab1:
-    text_in = st.text_area("Input Text", value="el movie كانت gamda gedan", height=100)
-    file_in = st.file_uploader("Or upload .txt file", type=["txt"])
-    if file_in is not None:
-        lines = [ln.strip() for ln in file_in.getvalue().decode("utf-8").splitlines() if ln.strip()]
+    if "active_text" not in st.session_state:
+        st.session_state.active_text = SAMPLES["Franco + Arabic"]
+
+    st.caption("Quick samples:")
+    cols = st.columns(len(SAMPLES))
+    for col, (label, sample_txt) in zip(cols, SAMPLES.items()):
+        if col.button(label, use_container_width=True):
+            st.session_state.active_text = sample_txt
+
+    text_in = st.text_area("Input text", key="active_text", height=95)
+    uploaded = st.file_uploader("Or load first non-empty line from `.txt`", type=["txt"])
+    if uploaded is not None:
+        lines = [ln.strip() for ln in uploaded.getvalue().decode("utf-8").splitlines() if ln.strip()]
         if lines:
             text_in = lines[0]
 
-    if analyzers:
-        model_name = st.selectbox("Select Model", list(analyzers.keys()))
-        if st.button("Analyze", type="primary"):
-            r = analyzers[model_name].analyze(text_in)
-            df = pd.DataFrame({
-                "Token": r["tokens"],
-                "Language Tag": r["language_tags"],
-                "Normalized": r["normalized"],
-            })
-            st.dataframe(df, use_container_width=True)
-            st.metric("Predicted Sentiment", r["sentiment"])
-            st.json({k: round(float(v), 4) for k, v in r["sentiment_probs"].items()})
+    c_sel, c_btn = st.columns([3, 1])
+    model_name = c_sel.selectbox("Model", list(analyzers.keys()))
+    run_btn = c_btn.button("Analyze Text", type="primary", use_container_width=True)
 
+    if run_btn:
+        res = analyzers[model_name].analyze(text_in)
+        switch_cnt = sum(1 for t in res["language_tags"] if t.lower() in ("lang1", "lang2"))
+        unique_langs = len({t.lower() for t in res["language_tags"] if t.lower() != "other"})
+        top_conf = max(res["sentiment_probs"].values())
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Sentiment", res["sentiment"])
+        k2.metric("Confidence", f"{top_conf * 100:.1f}%")
+        k3.metric("Tokens", len(res["tokens"]))
+        k4.metric("Language Mix", f"{unique_langs} tags ({switch_cnt} toks)")
+
+        st.subheader("Interactive Token Map")
+        render_token_badges(res["tokens"], res["language_tags"], res["normalized"])
+
+        left, right = st.columns([1.2, 1])
+        with left:
+            st.subheader("Token Breakdown")
+            df = pd.DataFrame({
+                "Token": res["tokens"],
+                "Tag": res["language_tags"],
+                "Normalized": res["normalized"],
+            })
+            st.dataframe(df, use_container_width=True, hide_index=True)
+        with right:
+            render_probs_chart(res["sentiment_probs"])
+
+        dl1, dl2 = st.columns(2)
+        dl1.download_button(
+            "Download CSV",
+            df.to_csv(index=False).encode("utf-8"),
+            file_name="analysis_tokens.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+        dl2.download_button(
+            "Download JSON",
+            json.dumps(res, ensure_ascii=False, indent=2).encode("utf-8"),
+            file_name="analysis_result.json",
+            mime="application/json",
+            use_container_width=True,
+        )
+
+# =============================================================================
+# TAB 2: COMPARE ALL 3 MODELS
+# =============================================================================
 with tab2:
-    cmp_in = st.text_area("Input Text for Comparison", value="انا 3ayez اروح السينما بكرة", height=100)
-    if analyzers and st.button("Compare Models", type="primary"):
-        sent_rows, tok_rows = [], []
+    cmp_text = st.text_area(
+        "Text to compare across all models",
+        value=SAMPLES["Egyptian + Arabizi"],
+        height=90,
+    )
+    if st.button("Run Side-by-Side Comparison", type="primary"):
+        rows, chart_data = [], {}
         for mname, an in analyzers.items():
-            r = an.analyze(cmp_in)
-            sent_rows.append({
+            r = an.analyze(cmp_text)
+            chart_data[mname] = r["sentiment_probs"]
+            rows.append({
                 "Model": mname,
                 "Sentiment": r["sentiment"],
-                "Confidence": round(float(max(r["sentiment_probs"].values())), 4),
+                "Top Confidence": f"{max(r['sentiment_probs'].values()) * 100:.1f}%",
+                "Tagged Tokens": " ".join(f"{t}[{l}]" for t, l in zip(r["tokens"], r["language_tags"])),
+                "Normalized": " ".join(r["normalized"]),
             })
-            tok_rows.append({
-                "Model": mname,
-                "Tagged Output": " ".join(f"{t}/{l}" for t, l in zip(r["tokens"], r["language_tags"])),
-                "Normalized Text": " ".join(r["normalized"]),
-            })
-        st.subheader("Sentiment Comparison")
-        st.dataframe(pd.DataFrame(sent_rows), use_container_width=True)
-        st.subheader("Token & Normalization Comparison")
-        st.dataframe(pd.DataFrame(tok_rows), use_container_width=True)
 
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+        labels = list(next(iter(chart_data.values())).keys())
+        fig = go.Figure()
+        for mname, probs in chart_data.items():
+            fig.add_trace(go.Bar(
+                name=mname,
+                x=labels,
+                y=[round(probs[k] * 100, 2) for k in labels],
+            ))
+        fig.update_layout(
+            barmode="group",
+            yaxis=dict(range=[0, 105], title="Probability (%)"),
+            height=320,
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+# =============================================================================
+# TAB 3: RAG CHATBOT
+# =============================================================================
 with tab3:
-    q_in = st.text_input(
-        "Ask about the app, models, datasets, or ablations",
-        value="What is the difference between Model 2 and Model 3?",
-    )
-    if st.button("Ask Chatbot", type="primary"):
-        ans, sources = rag.answer(q_in)
-        st.markdown(ans)
-        if sources:
-            st.markdown("**Retrieved Documentation Chunks:**\n" + "\n".join(sources))
+    if "rag_messages" not in st.session_state:
+        st.session_state.rag_messages = [
+            {
+                "role": "assistant",
+                "content": "اسألني عن الموديلات الـ 3، الداتاسيت (LinCE / ArSAS)، أو الـ normalization.",
+                "hits": [],
+            }
+        ]
+
+    for msg in st.session_state.rag_messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+            for h in msg.get("hits", []):
+                st.markdown(
+                    f'<div class="source-card"><b>{h["title"]}</b> · similarity: <code>{h["score"]:.3f}</code></div>',
+                    unsafe_allow_html=True,
+                )
+
+    prompt = st.chat_input("Ask a question about the project documentation...")
+    if prompt:
+        st.session_state.rag_messages.append({"role": "user", "content": prompt, "hits": []})
+        ans, hits = rag.answer(prompt)
+        st.session_state.rag_messages.append({"role": "assistant", "content": ans, "hits": hits})
+        st.rerun()
